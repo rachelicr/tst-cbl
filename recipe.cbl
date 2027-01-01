@@ -21,3 +21,4 @@ r-package:
 
 pip:
   - humanize==4.17.0
+  - requests
