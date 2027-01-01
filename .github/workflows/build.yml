@@ -1,0 +1,178 @@
+name: Build and publish
+
+# Runs on every push to main, or by hand:
+# 1. conda on 4 platforms
+# 2. docker and singularity on linux, from the exact export of the conda build
+# 3. if everything passed, publishes them as "latest" in the packages of this repo:
+#    REPO (docker), REPO-sif and REPO-sif-arm64 (singularity)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# A new push stops the build of an older one
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+env:
+  GITHUB_PAT: ${{ github.token }}
+  VALIDATE: --validate validate/validate.sh
+
+jobs:
+  conda:
+    name: conda ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # If your packages are not available on a platform, delete its two lines
+        include:
+          - platform: linux-64
+            runner: ubuntu-22.04
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - platform: osx-64
+            runner: macos-15-intel
+          - platform: osx-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: cbl-env
+
+      - name: Install coble
+        run: conda install -y rachelsa::coble
+
+      - name: Build
+        run: coble build --recipe recipe.cbl --rebuild $VALIDATE
+
+      - name: Validate
+        run: |
+          conda activate "$(sed -n 's/^ *- *environment: *//p' recipe.cbl)"
+          validate.sh
+
+      - name: Save the exports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conda-${{ matrix.platform }}
+          path: recipe*
+
+  containers:
+    name: ${{ matrix.container }} ${{ matrix.arch }}
+    needs: conda
+    strategy:
+      fail-fast: false
+      matrix:
+        container: [docker, apptainer]
+        # To leave out arm64, delete it here, its four lines below, in the publish job, and in version.yml
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            platform: linux-64
+            runner: ubuntu-24.04
+            sif: sif
+          - arch: arm64
+            platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            sif: sif-arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the export from the conda build
+        uses: actions/download-artifact@v4
+        with:
+          name: conda-${{ matrix.platform }}
+          path: conda-build
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: cbl-env
+
+      - name: Install coble
+        run: conda install -y rachelsa::coble
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.cargo
+          df -h /
+
+      - name: Install apptainer
+        if: matrix.container == 'apptainer'
+        run: |
+          # Ubuntu 24.04 stops ordinary users building containers unless this is turned off
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          DEB=apptainer_1.6.1_${{ matrix.arch }}.deb
+          wget -q "https://github.com/apptainer/apptainer/releases/download/v1.6.1/$DEB"
+          sudo apt-get update
+          sudo apt-get install -y "./$DEB"
+
+      # The packages are named after this repo, in lower case
+      - name: Set the image name
+        run: echo "IMAGE=$(echo "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          coble build --recipe conda-build/recipe_export_${{ matrix.platform }}.cbl --ubuntu 22.04 \
+            --containers ${{ matrix.container }} --image "$IMAGE:main-${{ matrix.arch }}" $VALIDATE
+
+      - name: Validate and push docker
+        if: matrix.container == 'docker'
+        run: |
+          docker run --rm "$IMAGE:main-${{ matrix.arch }}" bash -lic validate.sh
+          echo "$GITHUB_PAT" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:main-${{ matrix.arch }}"
+
+      - name: Validate and push singularity
+        if: matrix.container == 'apptainer'
+        run: |
+          SIF="$(basename "$IMAGE")-main-${{ matrix.arch }}.sif"
+          apptainer exec "$SIF" validate.sh
+          echo "$GITHUB_PAT" | apptainer registry login --username "$GITHUB_ACTOR" --password-stdin oras://ghcr.io
+          apptainer push "$SIF" "oras://$IMAGE-${{ matrix.sif }}:main"
+
+      - name: Save the Dockerfile, def and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.container }}-${{ matrix.arch }}
+          path: conda-build
+
+  publish:
+    name: publish as latest
+    needs: containers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: oras-project/setup-oras@v1
+
+      - name: Tag as latest
+        run: |
+          IMAGE=$(echo "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "$GITHUB_PAT" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:main-amd64" "$IMAGE:main-arm64"
+          oras tag "$IMAGE-sif:main" latest
+          oras tag "$IMAGE-sif-arm64:main" latest
+          {
+            echo "### Published"
+            echo '```bash'
+            echo "docker pull $IMAGE:latest"
+            echo "singularity pull oras://$IMAGE-sif:latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

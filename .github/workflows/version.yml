@@ -1,0 +1,65 @@
+name: Release a version
+
+# Gives a version number to what is on main now, without building it again:
+# 1. checks that the build of the last commit on main passed
+# 2. adds the version to the published docker and singularity images
+# 3. makes a GitHub release and git tag, with the exports attached
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+  packages: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: oras-project/setup-oras@v1
+
+      - name: Check the version number is new
+        run: |
+          if ! echo "$VERSION" | grep -qE '^[0-9]+(\.[0-9]+)*$'; then
+            echo "The version must be numbers and dots, e.g. 1.0.0"
+            exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "Version $VERSION has already been released"
+            exit 1
+          fi
+
+      - name: Check the build of main passed, and get its exports
+        run: |
+          SHA=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          RUN=$(gh run list --workflow build.yml --commit "$SHA" --status success --limit 1 --json databaseId --jq '.[].databaseId')
+          if [ -z "$RUN" ]; then
+            echo "The last commit on main ($SHA) has no build that passed. Wait for it to finish, or fix it, and try again"
+            exit 1
+          fi
+          gh run download "$RUN" --pattern 'conda-*' --dir exports
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: Add the version to the images
+        run: |
+          IMAGE=$(echo "ghcr.io/$GH_REPO" | tr '[:upper:]' '[:lower:]')
+          echo "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for PACKAGE in "$IMAGE" "$IMAGE-sif" "$IMAGE-sif-arm64"; do
+            oras tag "$PACKAGE:latest" "$VERSION"
+          done
+
+      - name: Make the release
+        run: |
+          gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --generate-notes \
+            exports/conda-linux-64/recipe_export.cbl exports/*/recipe_export_*.cbl
